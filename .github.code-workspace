@@ -1,0 +1,17 @@
+{
+	"folders": [
+		{
+			"name": ".github",
+			"path": "../t_bot/python-mt5-trading-bot/.github"
+		},
+		{
+			"name": "Trading Bot",
+			"path": "."
+		},
+		{
+			"name": "docker",
+			"path": "../t_bot/python-mt5-trading-bot/docker"
+		}
+	],
+	"settings": {}
+}

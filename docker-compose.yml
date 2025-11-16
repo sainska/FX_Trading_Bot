@@ -1,0 +1,18 @@
+version: '3.8'
+
+services:
+  trading-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    volumes:
+      - ./src:/app/src
+      - ./docker/entrypoint.sh:/app/entrypoint.sh
+    env_file:
+      - .env
+    restart: always
+    command: ["sh", "/app/entrypoint.sh"] 
+
+networks:
+  default:
+    driver: bridge

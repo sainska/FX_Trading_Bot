@@ -1,0 +1,3 @@
+enhance the bot strategies to make good profit and also rensure to install the one for newscrapper and any news update it should send to telegram and also when the market is open is should notify which market is open in the telegram chat
+
+WHEN THE BOT IS STOPPED NITIFY THE CHAT THROUGH TELEGRAM AND THE COURSE IF ITS NETWORK METATRADER OR THE CAURSE SHUTDOWN OR ANY THING THAT CAUSED TO STOP

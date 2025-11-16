@@ -1,0 +1,11 @@
+# from repo root (Windows PowerShell/CMD)
+docker build -t crowdempire/trading_bot:latest -f docker/entrypoint.sh
+docker push crowdempire/trading_bot:latest
+
+cd "C:\Users\sainska\Desktop\Trading Bot"
+# simplest (Docker will look for Dockerfile in current dir)
+docker build -t crowdempire/trading_bot:latest .
+# or explicitly
+docker build -t crowdempire/trading_bot:latest -f "Dockerfile" .
+# capture full log
+docker build -t crowdempire/trading_bot:latest . 2>&1 | Tee-Object -FilePath build.log
