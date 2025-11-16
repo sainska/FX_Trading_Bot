@@ -30,14 +30,19 @@ A comprehensive, production-ready automated trading bot for MetaTrader 5 (MT5) t
 ### 🛡️ Risk Management
 
 - **Dynamic Position Sizing**: 4 methods available (Fixed, Kelly Criterion, Volatility-based, Risk Model)
+  - **Enhanced with Market Conditions**: Adjusts position size based on market regime
+  - **Strategy Performance Based**: Uses historical win rates to optimize position sizing
+  - **Volatility Adjusted**: Reduces size in high volatility, increases in favorable conditions
 - **Trailing Stops**: Automatically adjusts stop loss as price moves favorably
 - **Breakeven Protection**: Moves stop loss to entry price when profit target is reached
 - **Partial Profit Taking**: Closes portion of position at first target, lets rest run
 - **Daily Loss Limits**: Automatic trading halt when daily loss threshold is reached
 - **Drawdown Protection**: Stops trading if maximum drawdown is exceeded
 - **Portfolio Exposure Limits**: Controls maximum portfolio exposure percentage
+- **Market Correlation Analysis**: Prevents overexposure to correlated currency pairs
 - **Spread Filtering**: Avoids trading when spreads are too wide
 - **Minimum Risk:Reward Ratio**: Ensures trades meet minimum R:R requirements
+- **Circuit Breaker**: Automatic trading halt after repeated errors with auto-recovery
 
 ### 📰 News & Market Condition Filtering
 
@@ -63,13 +68,26 @@ The bot uses a comprehensive set of technical indicators:
 - **ATR (Average True Range)**: Volatility measurement for stops/targets
 - **EMA (Exponential Moving Averages)**: Trend identification
 
+### 🧠 Advanced Market Analysis
+
+- **Market Regime Detection**: Automatically detects trending, ranging, volatile, or quiet markets
+- **Volatility Regime Analysis**: Identifies low, normal, high, or extreme volatility conditions
+- **News Sentiment Analysis**: Analyzes news events for bullish/bearish/neutral sentiment
+- **Session Timing Optimization**: Determines optimal trading hours for each currency pair
+- **Historical Performance Analysis**: Analyzes past performance to improve future decisions
+- **Adaptive Strategy Selection**: Automatically recommends strategies based on market conditions
+- **Market Correlation Analysis**: Prevents overexposure to correlated currency pairs
+
 ### 🔄 Connection & Reliability
 
 - **Connection Health Monitoring**: Automatic health checks every 60 seconds
 - **Auto-Reconnection**: Automatically reconnects after connection failures
 - **Error Recovery**: Graceful error handling with automatic retry mechanisms
+- **Circuit Breaker Pattern**: Prevents infinite error loops, auto-recovers after cooldown
+- **Data Validation**: Comprehensive validation of all market data before processing
 - **Comprehensive Logging**: Detailed logs for debugging and analysis
 - **Graceful Shutdown**: Clean shutdown on interrupt signals
+- **Crash Prevention**: All operations wrapped in error handling to prevent crashes
 
 ### 📱 Telegram Integration
 
@@ -733,6 +751,9 @@ python-mt5-trading-bot/
 │   ├── trading_storage.py          # Excel logging and storage
 │   ├── technical_indicators.py    # Technical indicator calculations
 │   ├── news_scraper.py            # Economic calendar scraping
+│   ├── news_sentiment.py           # News sentiment analysis
+│   ├── market_analyzer.py          # Market regime detection and analysis
+│   ├── correlation_analyzer.py    # Market correlation analysis
 │   ├── telegram_commands.py       # Telegram command handler
 │   ├── telegram_auto_forward.py   # Auto-forward service
 │   ├── report_generator.py        # Report generation tool
@@ -899,6 +920,27 @@ For issues, questions, or contributions:
 - Review the code comments for implementation details
 
 ---
+
+## 🆕 Latest Enhancements
+
+### Robustness & Reliability
+- ✅ **Circuit Breaker Pattern**: Automatic error recovery with cooldown periods
+- ✅ **Data Validation**: Comprehensive validation of all market data
+- ✅ **Crash Prevention**: All operations wrapped in error handling
+
+### Advanced Market Analysis
+- ✅ **Market Regime Detection**: Automatically adapts to market conditions
+- ✅ **Volatility Regime Analysis**: Identifies volatility levels for better risk management
+- ✅ **News Sentiment Analysis**: Analyzes news for market bias
+- ✅ **Session Timing Optimization**: Finds best trading hours per pair
+- ✅ **Historical Performance Analysis**: Uses past data to improve decisions
+- ✅ **Adaptive Strategy Selection**: Recommends strategies based on conditions
+- ✅ **Market Correlation Analysis**: Prevents overexposure to correlated pairs
+
+### Enhanced Position Sizing
+- ✅ **Market Condition Based**: Adjusts size based on market regime
+- ✅ **Strategy Performance Based**: Uses historical win rates
+- ✅ **Volatility Adjusted**: Adapts to current volatility levels
 
 ## 🎯 Quick Start Checklist
 

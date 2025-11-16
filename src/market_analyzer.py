@@ -269,4 +269,180 @@ class MarketAnalyzer:
             return False, "Market too quiet - low opportunity"
         else:
             return False, f"Market regime ({regime.regime}) doesn't match strategy preferences"
+    
+    def detect_volatility_regime(self, df: pd.DataFrame, lookback: int = 50) -> Literal["low", "normal", "high", "extreme"]:
+        """
+        Detect current volatility regime for adaptive strategy selection.
+        
+        Args:
+            df: DataFrame with OHLCV data
+            lookback: Number of bars to analyze
+            
+        Returns:
+            Volatility regime: "low", "normal", "high", or "extreme"
+        """
+        if len(df) < lookback:
+            lookback = len(df)
+        
+        if lookback < 10:
+            return "normal"
+        
+        recent = df.tail(lookback).copy()
+        
+        if "atr" not in recent.columns:
+            return "normal"
+        
+        atr_values = recent["atr"].dropna()
+        if len(atr_values) < 10:
+            return "normal"
+        
+        current_atr = atr_values.iloc[-1]
+        avg_atr = atr_values.mean()
+        std_atr = atr_values.std()
+        
+        if std_atr == 0:
+            return "normal"
+        
+        # Calculate z-score
+        z_score = (current_atr - avg_atr) / std_atr
+        
+        if z_score < -1.0:
+            return "low"
+        elif z_score < 1.0:
+            return "normal"
+        elif z_score < 2.0:
+            return "high"
+        else:
+            return "extreme"
+    
+    def get_optimal_entry_exit_times(self, df: pd.DataFrame, symbol: str) -> dict:
+        """
+        Analyze historical data to determine optimal entry/exit times.
+        
+        Args:
+            df: Historical DataFrame with time and price data
+            symbol: Trading symbol
+            
+        Returns:
+            Dictionary with optimal timing recommendations
+        """
+        if len(df) < 100:
+            return {
+                "sufficient_data": False,
+                "message": "Insufficient historical data"
+            }
+        
+        result = {
+            "sufficient_data": True,
+            "best_entry_hours": [],
+            "best_exit_hours": [],
+            "worst_hours": [],
+            "avg_volatility_by_hour": {},
+            "win_rate_by_hour": {}
+        }
+        
+        if "time" in df.columns:
+            df["hour"] = pd.to_datetime(df["time"]).dt.hour
+            
+            # Calculate average volatility by hour
+            if "atr" in df.columns:
+                hourly_volatility = df.groupby("hour")["atr"].mean()
+                result["avg_volatility_by_hour"] = hourly_volatility.to_dict()
+                
+                # Best hours for entry (moderate volatility)
+                best_hours = hourly_volatility.nlargest(5).index.tolist()
+                result["best_entry_hours"] = [int(h) for h in best_hours]
+                
+                # Worst hours (very low or very high volatility)
+                worst_hours = hourly_volatility.nsmallest(3).index.tolist()
+                result["worst_hours"] = [int(h) for h in worst_hours]
+        
+        return result
+    
+    def calculate_historical_win_rate(self, df: pd.DataFrame, strategy_signals: list) -> dict:
+        """
+        Calculate historical win rate for strategy signals.
+        
+        Args:
+            df: Historical DataFrame
+            strategy_signals: List of historical signal results
+            
+        Returns:
+            Dictionary with win rate statistics
+        """
+        if not strategy_signals or len(strategy_signals) == 0:
+            return {
+                "total_signals": 0,
+                "win_rate": 0.0,
+                "avg_profit": 0.0,
+                "avg_loss": 0.0,
+                "profit_factor": 0.0
+            }
+        
+        wins = sum(1 for s in strategy_signals if s.get("profit", 0) > 0)
+        losses = sum(1 for s in strategy_signals if s.get("profit", 0) < 0)
+        total = len(strategy_signals)
+        
+        win_rate = (wins / total * 100) if total > 0 else 0.0
+        
+        profits = [s.get("profit", 0) for s in strategy_signals if s.get("profit", 0) > 0]
+        losses_list = [abs(s.get("profit", 0)) for s in strategy_signals if s.get("profit", 0) < 0]
+        
+        avg_profit = sum(profits) / len(profits) if profits else 0.0
+        avg_loss = sum(losses_list) / len(losses_list) if losses_list else 0.0
+        profit_factor = (avg_profit / avg_loss) if avg_loss > 0 else 0.0
+        
+        return {
+            "total_signals": total,
+            "wins": wins,
+            "losses": losses,
+            "win_rate": win_rate,
+            "avg_profit": avg_profit,
+            "avg_loss": avg_loss,
+            "profit_factor": profit_factor
+        }
+    
+    def get_adaptive_strategy_recommendation(self, regime: MarketRegime, volatility_regime: str) -> dict:
+        """
+        Recommend which strategies to use based on market conditions.
+        
+        Args:
+            regime: Current market regime
+            volatility_regime: Current volatility regime
+            
+        Returns:
+            Dictionary with strategy recommendations
+        """
+        recommendations = {
+            "trend_strategy": False,
+            "scalping_strategy": False,
+            "swing_strategy": False,
+            "breakout_strategy": False,
+            "mean_reversion_strategy": False,
+            "momentum_strategy": False,
+            "divergence_strategy": False,
+            "reason": ""
+        }
+        
+        if regime.regime == "trending":
+            recommendations["trend_strategy"] = True
+            recommendations["momentum_strategy"] = True
+            recommendations["swing_strategy"] = True
+            recommendations["reason"] = "Trending market - use trend-following strategies"
+        elif regime.regime == "ranging":
+            recommendations["mean_reversion_strategy"] = True
+            recommendations["swing_strategy"] = True
+            recommendations["reason"] = "Range-bound market - use mean reversion strategies"
+        elif regime.regime == "volatile":
+            if volatility_regime in ["high", "extreme"]:
+                recommendations["breakout_strategy"] = True
+                recommendations["reason"] = "High volatility - use breakout strategies with caution"
+            else:
+                recommendations["scalping_strategy"] = True
+                recommendations["reason"] = "Volatile market - scalping may work"
+        else:  # quiet
+            recommendations["swing_strategy"] = True
+            recommendations["reason"] = "Quiet market - swing trading preferred"
+        
+        return recommendations
 

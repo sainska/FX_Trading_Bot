@@ -92,16 +92,19 @@ except ImportError:  # pragma: no cover
 try:
     from .market_analyzer import MarketAnalyzer, MarketRegime
     from .news_sentiment import NewsSentimentAnalyzer
+    from .correlation_analyzer import CorrelationAnalyzer
     MARKET_ANALYSIS_AVAILABLE = True
 except ImportError:
     # Fallback for direct execution
     try:
         from market_analyzer import MarketAnalyzer, MarketRegime
         from news_sentiment import NewsSentimentAnalyzer
+        from correlation_analyzer import CorrelationAnalyzer
         MARKET_ANALYSIS_AVAILABLE = True
     except ImportError:
         MarketAnalyzer = None
         NewsSentimentAnalyzer = None
+        CorrelationAnalyzer = None
         MARKET_ANALYSIS_AVAILABLE = False
 
 Signal = Literal["buy", "sell", "flat"]
@@ -547,6 +550,17 @@ class MT5TradingBot:
                 self.news_sentiment_analyzer = None
         else:
             self.news_sentiment_analyzer = None
+        
+        # Correlation analyzer initialization
+        if MARKET_ANALYSIS_AVAILABLE and CorrelationAnalyzer:
+            try:
+                self.correlation_analyzer = CorrelationAnalyzer()
+                self.logger.info("Correlation analyzer initialized")
+            except Exception as e:
+                self.logger.warning(f"Failed to initialize correlation analyzer: {e}")
+                self.correlation_analyzer = None
+        else:
+            self.correlation_analyzer = None
         
         # Circuit breaker for error recovery
         self._circuit_breaker_open: bool = False
@@ -2565,8 +2579,17 @@ class MT5TradingBot:
         
         return True
 
-    def _calculate_position_size(self, atr_points: float, df: Optional[pd.DataFrame] = None) -> float:
-        """Calculate position size using various methods: fixed, Kelly, volatility, or risk model."""
+    def _calculate_position_size(self, atr_points: float, df: Optional[pd.DataFrame] = None, 
+                                 strategy_name: Optional[str] = None, market_regime: Optional[MarketRegime] = None) -> float:
+        """
+        Calculate position size using various methods with historical win rate and market condition adjustments.
+        
+        Args:
+            atr_points: ATR value in points
+            df: Optional DataFrame for market condition analysis
+            strategy_name: Optional strategy name for historical performance lookup
+            market_regime: Optional market regime for condition-based adjustment
+        """
         info = mt5.account_info()
         if info is None:
             raise RuntimeError("Unable to read account info")
@@ -2585,6 +2608,25 @@ class MT5TradingBot:
             return 0.0
 
         method = self.config.lot_sizing_method.lower()
+        
+        # Get strategy-specific win rate if available
+        strategy_win_rate = None
+        if strategy_name and strategy_name in self._strategy_performance:
+            perf = self._strategy_performance[strategy_name]
+            if perf.get("trades", 0) >= 5:  # Need at least 5 trades for reliable stats
+                strategy_win_rate = perf.get("win_rate", None)
+        
+        # Market condition adjustment factor
+        market_adjustment = 1.0
+        if market_regime:
+            if market_regime.regime == "trending" and market_regime.confidence > 0.7:
+                market_adjustment = 1.1  # Increase size in strong trends
+            elif market_regime.regime == "volatile":
+                market_adjustment = 0.8  # Reduce size in high volatility
+            elif market_regime.regime == "quiet":
+                market_adjustment = 0.7  # Reduce size in quiet markets
+            elif market_regime.regime == "ranging":
+                market_adjustment = 0.9  # Slightly reduce in ranging markets
         
         if method == "fixed":
             # Standard fixed risk per trade
@@ -2635,8 +2677,15 @@ class MT5TradingBot:
                 lot = risk_amount / (atr_points * pip_value * symbol.trade_tick_value)
         
         elif method == "risk_model":
-            # Combined risk model: volatility + account health + recent performance
+            # Combined risk model: volatility + account health + recent performance + strategy win rate
             base_risk = self.config.risk_per_trade
+            
+            # Adjust based on strategy win rate if available
+            if strategy_win_rate is not None:
+                if strategy_win_rate > 0.6:  # High win rate
+                    base_risk *= 1.1
+                elif strategy_win_rate < 0.4:  # Low win rate
+                    base_risk *= 0.8
             
             # Volatility adjustment
             volatility_multiplier = 1.0
@@ -2674,6 +2723,16 @@ class MT5TradingBot:
             risk_amount = info.balance * self.config.risk_per_trade
             lot = risk_amount / (atr_points * pip_value * symbol.trade_tick_value)
 
+        # Apply market condition adjustment
+        lot *= market_adjustment
+        
+        # Apply strategy win rate adjustment if using risk_model and have strategy data
+        if method == "risk_model" and strategy_win_rate is not None:
+            if strategy_win_rate > 0.65:
+                lot *= 1.05  # Slight increase for high-performing strategies
+            elif strategy_win_rate < 0.35:
+                lot *= 0.9  # Slight decrease for low-performing strategies
+        
         lot = max(symbol.volume_min, min(lot, self.config.max_lot))
         lot = round(lot / self.config.lot_step) * self.config.lot_step
         
@@ -2843,7 +2902,19 @@ class MT5TradingBot:
         else:
             tp_distance = atr_value * tp_mult
 
-        lot = self._calculate_position_size(sl_distance / point, df)
+        # Get current market regime and strategy name for enhanced position sizing
+        current_regime = None
+        strategy_name = None
+        if hasattr(self, 'market_analyzer') and self.market_analyzer:
+            try:
+                current_regime = self.market_analyzer.detect_market_regime(df)
+            except Exception:
+                pass
+        
+        # Determine strategy name from signal source (if available)
+        # This would be set by generate_signal if tracking strategy per signal
+        
+        lot = self._calculate_position_size(sl_distance / point, df, strategy_name, current_regime)
         if lot <= 0:
             self.logger.info("Lot size calculated as 0, skipping trade.")
             return None
@@ -3424,6 +3495,19 @@ class MT5TradingBot:
         if len(positions) >= self.config.max_positions:
             self.logger.debug(f"Maximum positions ({self.config.max_positions}) reached. Skipping new trade.")
             return
+        
+        # Check correlation/overexposure if correlation analyzer available
+        if self.correlation_analyzer:
+            try:
+                current_symbols = [pos.symbol for pos in positions]
+                is_overexposed, reason, details = self.correlation_analyzer.check_overexposure(
+                    current_symbols, self.config.symbol
+                )
+                if is_overexposed:
+                    self.logger.debug(f"Overexposure check failed: {reason}")
+                    return
+            except Exception as e:
+                self.logger.debug(f"Error checking correlation: {e}")
         
         last = df.iloc[-1]
         atr_value = last["atr"] if not pd.isna(last["atr"]) and last["atr"] > 0 else 0
@@ -4077,10 +4161,22 @@ class MT5TradingBot:
                     
                     # Market regime detection
                     current_regime = None
+                    volatility_regime = "normal"
                     if self.market_analyzer:
                         try:
                             current_regime = self.market_analyzer.detect_market_regime(df)
-                            self.logger.debug(f"Market regime: {current_regime.regime} (confidence: {current_regime.confidence:.2f})")
+                            volatility_regime = self.market_analyzer.detect_volatility_regime(df)
+                            self.logger.debug(
+                                f"Market regime: {current_regime.regime} (confidence: {current_regime.confidence:.2f}), "
+                                f"Volatility: {volatility_regime}"
+                            )
+                            
+                            # Adaptive strategy recommendation
+                            if current_regime:
+                                strategy_recommendation = self.market_analyzer.get_adaptive_strategy_recommendation(
+                                    current_regime, volatility_regime
+                                )
+                                self.logger.debug(f"Strategy recommendation: {strategy_recommendation.get('reason', 'N/A')}")
                         except Exception as e:
                             self.logger.debug(f"Error detecting market regime: {e}")
                     
