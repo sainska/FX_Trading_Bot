@@ -4032,11 +4032,16 @@ class MT5TradingBot:
         if len(df) < 3:
             return False, f"Insufficient data: only {len(df)} bars"
         
-        # Check for required columns
-        required_cols = ["time", "open", "high", "low", "close", "volume"]
+        # Check for required columns (volume is optional - MT5 uses tick_volume)
+        required_cols = ["time", "open", "high", "low", "close"]
         missing_cols = [col for col in required_cols if col not in df.columns]
         if missing_cols:
             return False, f"Missing required columns: {missing_cols}"
+        
+        # Volume is optional - MT5 may provide tick_volume instead
+        if "volume" not in df.columns and "tick_volume" not in df.columns:
+            # This is not critical, just log a warning
+            self.logger.debug("No volume column found (neither 'volume' nor 'tick_volume')")
         
         # Check for NaN values in critical columns
         critical_cols = ["close", "high", "low", "open"]
