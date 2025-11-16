@@ -88,6 +88,22 @@ try:
 except ImportError:  # pragma: no cover
     ToastNotifier = None
 
+# Import new analysis modules
+try:
+    from .market_analyzer import MarketAnalyzer, MarketRegime
+    from .news_sentiment import NewsSentimentAnalyzer
+    MARKET_ANALYSIS_AVAILABLE = True
+except ImportError:
+    # Fallback for direct execution
+    try:
+        from market_analyzer import MarketAnalyzer, MarketRegime
+        from news_sentiment import NewsSentimentAnalyzer
+        MARKET_ANALYSIS_AVAILABLE = True
+    except ImportError:
+        MarketAnalyzer = None
+        NewsSentimentAnalyzer = None
+        MARKET_ANALYSIS_AVAILABLE = False
+
 Signal = Literal["buy", "sell", "flat"]
 
 
@@ -509,6 +525,39 @@ class MT5TradingBot:
                 self.config.enable_news_filter = False
         else:
             self.news_scraper = None
+        
+        # Market analyzer initialization
+        if MARKET_ANALYSIS_AVAILABLE and MarketAnalyzer:
+            try:
+                self.market_analyzer = MarketAnalyzer()
+                self.logger.info("Market analyzer initialized")
+            except Exception as e:
+                self.logger.warning(f"Failed to initialize market analyzer: {e}")
+                self.market_analyzer = None
+        else:
+            self.market_analyzer = None
+        
+        # News sentiment analyzer initialization
+        if MARKET_ANALYSIS_AVAILABLE and NewsSentimentAnalyzer:
+            try:
+                self.news_sentiment_analyzer = NewsSentimentAnalyzer()
+                self.logger.info("News sentiment analyzer initialized")
+            except Exception as e:
+                self.logger.warning(f"Failed to initialize news sentiment analyzer: {e}")
+                self.news_sentiment_analyzer = None
+        else:
+            self.news_sentiment_analyzer = None
+        
+        # Circuit breaker for error recovery
+        self._circuit_breaker_open: bool = False
+        self._circuit_breaker_errors: int = 0
+        self._circuit_breaker_threshold: int = 5
+        self._circuit_breaker_reset_time: float = 300.0  # 5 minutes
+        self._circuit_breaker_last_failure: Optional[float] = None
+        
+        # Data validation tracking
+        self._consecutive_data_errors: int = 0
+        self._max_data_errors: int = 10
         
         # Excel logging - use dedicated storage module
         try:
@@ -3844,6 +3893,86 @@ class MT5TradingBot:
             except Exception as e:
                 self.logger.warning(f"Error checking weekly summary time: {e}")
     
+    def _check_circuit_breaker(self) -> bool:
+        """
+        Check if circuit breaker should allow operations.
+        Returns True if operations should proceed, False if circuit is open.
+        """
+        if not self._circuit_breaker_open:
+            return True
+        
+        # Check if enough time has passed to attempt reset
+        now = time.time()
+        if self._circuit_breaker_last_failure and \
+           (now - self._circuit_breaker_last_failure) >= self._circuit_breaker_reset_time:
+            self.logger.info("Attempting circuit breaker reset...")
+            self._circuit_breaker_open = False
+            self._circuit_breaker_errors = 0
+            return True
+        
+        return False
+    
+    def _trigger_circuit_breaker(self, error_msg: str) -> None:
+        """Trigger circuit breaker after repeated errors."""
+        self._circuit_breaker_errors += 1
+        self._circuit_breaker_last_failure = time.time()
+        
+        if self._circuit_breaker_errors >= self._circuit_breaker_threshold:
+            self._circuit_breaker_open = True
+            self.logger.error(
+                f"Circuit breaker OPENED after {self._circuit_breaker_errors} errors. "
+                f"Last error: {error_msg}. Will retry in {self._circuit_breaker_reset_time/60:.1f} minutes."
+            )
+            self._notify("⚠️ Circuit Breaker", 
+                        f"Trading halted due to {self._circuit_breaker_errors} consecutive errors. "
+                        f"Auto-recovery in {self._circuit_breaker_reset_time/60:.1f} minutes.")
+    
+    def _reset_circuit_breaker(self) -> None:
+        """Reset circuit breaker after successful operation."""
+        if self._circuit_breaker_errors > 0:
+            self._circuit_breaker_errors = 0
+            if self._circuit_breaker_open:
+                self.logger.info("Circuit breaker reset - operations resuming")
+                self._notify("✅ Circuit Breaker", "Operations resumed successfully")
+            self._circuit_breaker_open = False
+            self._circuit_breaker_last_failure = None
+    
+    def _validate_market_data(self, df: pd.DataFrame) -> tuple[bool, Optional[str]]:
+        """
+        Validate market data before processing.
+        Returns (is_valid, error_message)
+        """
+        if df is None or df.empty:
+            return False, "DataFrame is None or empty"
+        
+        if len(df) < 3:
+            return False, f"Insufficient data: only {len(df)} bars"
+        
+        # Check for required columns
+        required_cols = ["time", "open", "high", "low", "close", "volume"]
+        missing_cols = [col for col in required_cols if col not in df.columns]
+        if missing_cols:
+            return False, f"Missing required columns: {missing_cols}"
+        
+        # Check for NaN values in critical columns
+        critical_cols = ["close", "high", "low", "open"]
+        for col in critical_cols:
+            if df[col].isna().any():
+                return False, f"NaN values found in {col}"
+        
+        # Check for invalid price data
+        last = df.iloc[-1]
+        if last["close"] <= 0 or last["high"] <= 0 or last["low"] <= 0:
+            return False, "Invalid price data (non-positive values)"
+        
+        if last["high"] < last["low"]:
+            return False, "Invalid OHLC data (high < low)"
+        
+        if last["high"] < last["close"] or last["low"] > last["close"]:
+            return False, "Invalid OHLC data (close outside high/low range)"
+        
+        return True, None
+    
     def run(self) -> None:
         self.initialize()
         if self.config.telegram_test_message and self.config.telegram_test_only:
@@ -3870,64 +3999,185 @@ class MT5TradingBot:
             last_bar_time: Optional[pd.Timestamp] = None
 
             while not flag["stop"]:
-                # Check connection health periodically
-                now_time = time.time()
-                if (self._last_connection_check is None or 
-                    now_time - self._last_connection_check >= self._connection_check_interval):
-                    if not self._check_connection_health():
-                        self.logger.warning("Connection health check failed. Waiting before retry...")
+                try:
+                    # Check circuit breaker
+                    if not self._check_circuit_breaker():
+                        self.logger.warning("Circuit breaker is OPEN - waiting before retry...")
+                        time.sleep(30)
+                        continue
+                    
+                    # Check connection health periodically
+                    now_time = time.time()
+                    if (self._last_connection_check is None or 
+                        now_time - self._last_connection_check >= self._connection_check_interval):
+                        try:
+                            if not self._check_connection_health():
+                                self.logger.warning("Connection health check failed. Waiting before retry...")
+                                self._trigger_circuit_breaker("Connection health check failed")
+                                time.sleep(10)
+                                continue
+                            self._reset_circuit_breaker()  # Reset on success
+                        except Exception as e:
+                            self.logger.error(f"Error in connection health check: {e}")
+                            self._trigger_circuit_breaker(f"Connection check error: {str(e)}")
+                            time.sleep(10)
+                            continue
+                        self._last_connection_check = now_time
+                    
+                    # Check risk limits before trading
+                    try:
+                        can_trade, risk_reason = self._check_risk_limits()
+                        if not can_trade:
+                            self.logger.warning(f"Trading halted: {risk_reason}")
+                            time.sleep(60)  # Wait 1 minute before checking again
+                            continue
+                    except Exception as e:
+                        self.logger.error(f"Error checking risk limits: {e}")
+                        self._trigger_circuit_breaker(f"Risk check error: {str(e)}")
                         time.sleep(10)
                         continue
-                    self._last_connection_check = now_time
+                    
+                    # Monitor position status changes (closed by SL/TP)
+                    try:
+                        self._monitor_positions()
+                    except Exception as e:
+                        self.logger.error(f"Error monitoring positions: {e}")
+                        # Don't trigger circuit breaker for position monitoring errors
+                    
+                    # Build feature frame and check for signals
+                    try:
+                        df = self.build_feature_frame()
+                    except Exception as e:
+                        self.logger.error(f"Error building feature frame: {e}")
+                        self._trigger_circuit_breaker(f"Feature frame error: {str(e)}")
+                        self._consecutive_data_errors += 1
+                        if self._consecutive_data_errors >= self._max_data_errors:
+                            self.logger.error(f"Too many data errors ({self._consecutive_data_errors}). Halting.")
+                            time.sleep(60)
+                        else:
+                            time.sleep(5)
+                        continue
+                    
+                    # Validate market data
+                    is_valid, validation_error = self._validate_market_data(df)
+                    if not is_valid:
+                        self.logger.error(f"Data validation failed: {validation_error}")
+                        self._consecutive_data_errors += 1
+                        if self._consecutive_data_errors >= self._max_data_errors:
+                            self.logger.error(f"Too many data validation errors. Halting.")
+                            self._trigger_circuit_breaker(f"Data validation: {validation_error}")
+                            time.sleep(60)
+                        else:
+                            time.sleep(5)
+                        continue
+                    
+                    # Reset data error counter on successful validation
+                    self._consecutive_data_errors = 0
+                    self._reset_circuit_breaker()
+                    
+                    # Market regime detection
+                    current_regime = None
+                    if self.market_analyzer:
+                        try:
+                            current_regime = self.market_analyzer.detect_market_regime(df)
+                            self.logger.debug(f"Market regime: {current_regime.regime} (confidence: {current_regime.confidence:.2f})")
+                        except Exception as e:
+                            self.logger.debug(f"Error detecting market regime: {e}")
+                    
+                    # News sentiment analysis
+                    news_bias = None
+                    if self.news_sentiment_analyzer and self.news_scraper:
+                        try:
+                            upcoming_news = self.news_scraper.get_upcoming_news(hours_ahead=24)
+                            if upcoming_news:
+                                news_bias, bias_confidence = self.news_sentiment_analyzer.get_market_bias(upcoming_news)
+                                if news_bias:
+                                    self.logger.debug(f"News bias: {news_bias} (confidence: {bias_confidence:.2f})")
+                        except Exception as e:
+                            self.logger.debug(f"Error analyzing news sentiment: {e}")
+                    
+                    # Manage existing positions (trailing stop, breakeven, partial profit)
+                    try:
+                        positions = mt5.positions_get(symbol=self.config.symbol) or []
+                        for pos in positions:
+                            try:
+                                self._manage_position_risk(pos, df)
+                            except Exception as e:
+                                self.logger.error(f"Error managing position {pos.ticket}: {e}")
+                                # Continue with other positions
+                    except Exception as e:
+                        self.logger.error(f"Error getting positions: {e}")
+                    
+                    self._maybe_log_status(df)
+                    
+                    # Process Telegram commands (polling mode)
+                    if self._telegram_command_handler:
+                        try:
+                            self._telegram_command_handler.get_updates()
+                        except Exception as e:
+                            self.logger.debug(f"Error processing Telegram commands: {e}")
+                    
+                    # Check and send daily/weekly summaries
+                    try:
+                        self._check_and_send_summaries()
+                    except Exception as e:
+                        self.logger.debug(f"Error checking summaries: {e}")
+                    
+                    # Send performance summary periodically (every 6 hours if trades exist)
+                    if self._total_trades > 0 and (self._last_status_log is None or 
+                        (now_time - self._last_status_log) >= 21600):  # 6 hours
+                        try:
+                            perf_summary = self._get_performance_summary()
+                            self._notify("📊 Performance Report", perf_summary)
+                            self._last_status_log = now_time
+                        except Exception as e:
+                            self.logger.debug(f"Error generating performance summary: {e}")
+                    
+                    # Generate signals and execute trades
+                    try:
+                        if len(df) > 0:
+                            current_bar_time = df.iloc[-1]["time"]
+                            if last_bar_time is None or current_bar_time > last_bar_time:
+                                signal_name = self.generate_signal(df)
+                                
+                                # Apply market regime filter if available
+                                if current_regime and self.market_analyzer:
+                                    strategy_prefs = {"prefers_trending": True, "min_confidence": 0.6}
+                                    should_trade, regime_reason = self.market_analyzer.should_trade_in_current_regime(
+                                        current_regime, strategy_prefs
+                                    )
+                                    if not should_trade and signal_name != "flat":
+                                        self.logger.debug(f"Signal filtered by market regime: {regime_reason}")
+                                        signal_name = "flat"
+                                
+                                # Log signal
+                                self._log_signal(signal_name, df, executed=False)
+                                self.handle_signal(signal_name, df)
+                                last_bar_time = current_bar_time
+                    except Exception as e:
+                        self.logger.error(f"Error in signal generation/handling: {e}")
+                        self._trigger_circuit_breaker(f"Signal error: {str(e)}")
+                        time.sleep(5)
+                        continue
                 
-                # Check risk limits before trading
-                can_trade, risk_reason = self._check_risk_limits()
-                if not can_trade:
-                    self.logger.warning(f"Trading halted: {risk_reason}")
-                    time.sleep(60)  # Wait 1 minute before checking again
+                except KeyboardInterrupt:
+                    self.logger.info("Keyboard interrupt received")
+                    flag["stop"] = True
+                    break
+                except Exception as e:
+                    self.logger.error(f"Unexpected error in main loop: {e}", exc_info=True)
+                    self._trigger_circuit_breaker(f"Unexpected error: {str(e)}")
+                    time.sleep(10)
                     continue
                 
-                # Monitor position status changes (closed by SL/TP)
-                self._monitor_positions()
-                
-                # Build feature frame and check for signals
-                df = self.build_feature_frame()
-                
-                # Manage existing positions (trailing stop, breakeven, partial profit)
-                positions = mt5.positions_get(symbol=self.config.symbol) or []
-                for pos in positions:
-                    self._manage_position_risk(pos, df)
-                
-                self._maybe_log_status(df)
-                
-                # Process Telegram commands (polling mode)
-                if self._telegram_command_handler:
-                    try:
-                        self._telegram_command_handler.get_updates()
-                    except Exception as e:
-                        self.logger.debug(f"Error processing Telegram commands: {e}")
-                
-                # Check and send daily/weekly summaries
-                self._check_and_send_summaries()
-                
-                # Send performance summary periodically (every 6 hours if trades exist)
-                if self._total_trades > 0 and (self._last_status_log is None or 
-                    (now_time - self._last_status_log) >= 21600):  # 6 hours
-                    perf_summary = self._get_performance_summary()
-                    self._notify("📊 Performance Report", perf_summary)
-                
-                current_bar_time = df.iloc[-1]["time"]
-                if last_bar_time is None or current_bar_time > last_bar_time:
-                    signal_name = self.generate_signal(df)
-                    # Log signal
-                    self._log_signal(signal_name, df, executed=False)
-                    self.handle_signal(signal_name, df)
-                    last_bar_time = current_bar_time
+                # Sleep before next iteration
+                time.sleep(self.config.polling_interval)
         
         # Check and generate scheduled reports
-        self._check_and_generate_reports()
-        
-        time.sleep(self.config.polling_interval)
+        try:
+            self._check_and_generate_reports()
+        except Exception as e:
+            self.logger.error(f"Error generating reports: {e}")
 
     def _maybe_log_status(self, df: pd.DataFrame) -> None:
         now = time.time()
