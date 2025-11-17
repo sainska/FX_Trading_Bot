@@ -203,6 +203,15 @@ All new features work automatically with no configuration needed:
 
 ---
 
+## 🎛 Strategy Trigger Modes & Notifications
+
+- New `strategy_trigger_mode` (`any` vs `alignment`) lets you test each strategy independently or keep the legacy voting behavior.
+- Every trade log, Telegram notification, and performance summary now includes the originating strategy, trigger reason, and (if applicable) strategy weight.
+- `enable_strategy_notifications` toggles whether strategy metadata is displayed in Telegram/logs.
+- Per-strategy performance is tracked end-to-end (signal → execution → closure) for easy benchmarking.
+
+---
+
 ## 🚀 Usage
 
 All features are **automatic** and require no manual intervention:

@@ -17,6 +17,7 @@
 - **Breakout Strategy**: Consolidation zone detection with confirmation
 - **Strategy Alignment**: Requires minimum number of strategies to agree (configurable, default: 2)
 - Only trades when multiple strategies align for higher probability
+- **Strategy Test Mode**: `strategy_trigger_mode="any"` fires trades per strategy with full telemetry
 
 #### 3. **News Filtering System** ✅ FIXED
 - **Status**: Now fully functional with mock data fallback

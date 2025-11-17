@@ -26,6 +26,7 @@ A comprehensive, production-ready automated trading bot for MetaTrader 5 (MT5) t
 - **Real-Time Market Analysis**: Continuous monitoring with configurable polling intervals
 - **Multi-Timeframe Support**: Higher timeframe confirmation for increased signal quality
 - **Session-Based Trading**: Trade during specific market sessions (Sydney, Tokyo, London, New York)
+- **Strategy Testing Mode**: Trigger trades as soon as any enabled strategy fires, with per-strategy logging
 
 ### 🛡️ Risk Management
 
@@ -96,6 +97,7 @@ The bot uses a comprehensive set of technical indicators:
 - **Auto-Forward Service**: Automatically forward messages to groups/channels
 - **Daily/Weekly Summaries**: Automated performance summaries
 - **Market Status Updates**: Real-time market session and news impact information
+- **Strategy Insights**: Optional per-strategy trigger details, weights, and reasons in every alert
 
 ### 📈 Performance Tracking
 
@@ -236,6 +238,15 @@ The bot implements 7 different trading strategies that can be used individually 
 
 ---
 
+### Strategy Trigger Modes
+
+- **`any` (default)**: Every enabled strategy can trigger trades independently. Each signal is logged, announced on Telegram (if enabled), and tracked in performance analytics with the exact strategy name and trigger reason.
+- **`alignment`**: Legacy weighted voting mode. Multiple strategies must agree before a trade is taken.
+
+Switch between modes with `strategy_trigger_mode` in `StrategyConfig`.
+
+---
+
 ### Multi-Strategy Voting System
 
 When multiple strategies are enabled, the bot uses a **weighted voting system**:
@@ -284,16 +295,16 @@ When multiple strategies are enabled, the bot uses a **weighted voting system**:
 
 ### Step 1: Clone the Repository
 
-```bash
-git clone https://github.com/yourusername/python-mt5-trading-bot.git
-cd python-mt5-trading-bot
-```
+   ```bash
+   git clone https://github.com/yourusername/python-mt5-trading-bot.git
+   cd python-mt5-trading-bot
+   ```
 
 ### Step 2: Create Virtual Environment (Recommended)
 
 **Windows:**
-```bash
-python -m venv venv
+   ```bash
+   python -m venv venv
 venv\Scripts\activate
 ```
 
@@ -305,9 +316,9 @@ source venv/bin/activate
 
 ### Step 3: Install Dependencies
 
-```bash
-pip install -r requirements.txt
-```
+   ```bash
+   pip install -r requirements.txt
+   ```
 
 **Required packages:**
 - `MetaTrader5` - MT5 API
@@ -383,6 +394,8 @@ cooldown_seconds: int = 60                # Seconds between trades
 ```python
 enable_multi_strategy: bool = True         # Enable multi-strategy mode
 require_strategy_alignment: int = 2        # Min strategies that must agree
+strategy_trigger_mode: str = "any"         # "any" (fire per strategy) or "alignment"
+enable_strategy_notifications: bool = True # Include strategy details in Telegram/logs
 
 # Individual strategies
 enable_trend_strategy: bool = True
@@ -404,6 +417,9 @@ strategy_weights: dict = {
     "Divergence": 1.3,
 }
 ```
+
+- `strategy_trigger_mode`: `any` fires each strategy independently; `alignment` requires multiple strategies to agree.
+- `enable_strategy_notifications`: Toggle per-strategy details in Telegram/logs.
 
 #### Risk Management
 
@@ -500,9 +516,9 @@ weekly_summary_time: str = "18:00"       # UTC time
 ### Method 1: Direct Execution
 
 **Windows:**
-```bash
-python src/python_mt5_bot.py
-```
+   ```bash
+   python src/python_mt5_bot.py
+   ```
 
 **Linux/Mac (with Wine):**
 ```bash
@@ -512,14 +528,14 @@ python3 src/python_mt5_bot.py
 ### Method 2: Using Docker
 
 **Build the Docker image:**
-```bash
-docker build -t python-mt5-trading-bot .
-```
+   ```bash
+   docker build -t python-mt5-trading-bot .
+   ```
 
 **Run the container:**
-```bash
-docker run --env-file .env python-mt5-trading-bot
-```
+   ```bash
+   docker run --env-file .env python-mt5-trading-bot
+   ```
 
 **Note:** Docker requires MT5 to be accessible, which may need special configuration.
 

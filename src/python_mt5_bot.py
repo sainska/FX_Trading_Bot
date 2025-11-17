@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -36,7 +37,7 @@ from io import StringIO
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 import MetaTrader5 as mt5
 import numpy as np
@@ -183,6 +184,8 @@ class StrategyConfig:
     # Multi-Strategy Configuration
     enable_multi_strategy: bool = True  # Use multiple strategies (Trend, Scalping, Swing, Breakout)
     require_strategy_alignment: int = 2  # Minimum number of strategies that must agree (2-4)
+    strategy_trigger_mode: Literal["alignment", "any"] = "any"  # alignment = voting, any = fire per strategy
+    enable_strategy_notifications: bool = True
     enable_trend_strategy: bool = True
     enable_scalping_strategy: bool = True
     enable_swing_strategy: bool = True
@@ -510,6 +513,8 @@ class MT5TradingBot:
         self._best_trade: Optional[float] = None
         self._worst_trade: Optional[float] = None
         self._strategy_performance: dict[str, dict] = {}  # Track performance per strategy
+        self._open_trade_strategies: dict[int, str] = {}
+        self._pending_strategy_signals: list[dict[str, Any]] = []
         
         # Error recovery
         self._consecutive_errors: int = 0
@@ -650,10 +655,20 @@ class MT5TradingBot:
             if not OPENPYXL_AVAILABLE:
                 self.logger.warning("openpyxl not installed. Excel logging will be limited. Install with: pip install openpyxl")
     
-    def _log_trade(self, trade_type: str, signal: str, price: float, volume: float, 
-                   sl: float, tp: Optional[float], position_ticket: Optional[int],
-                   result: Optional[object] = None, df: Optional[pd.DataFrame] = None,
-                   execution_analytics: Optional[dict] = None) -> None:
+    def _log_trade(
+        self,
+        trade_type: str,
+        signal: str,
+        price: float,
+        volume: float,
+        sl: float,
+        tp: Optional[float],
+        position_ticket: Optional[int],
+        result: Optional[object] = None,
+        df: Optional[pd.DataFrame] = None,
+        execution_analytics: Optional[dict] = None,
+        strategy: Optional[str] = None,
+    ) -> None:
         """Log a trade execution with enhanced execution analytics."""
         if not self.config.enable_excel_logging:
             return
@@ -666,6 +681,7 @@ class MT5TradingBot:
             "trade_type": trade_type,  # "OPEN", "CLOSE", "PARTIAL_CLOSE"
             "signal": signal,  # "BUY", "SELL"
             "symbol": self.config.symbol,
+            "strategy": strategy,
             "price": price,
             "volume": volume,
             "stop_loss": sl,
@@ -703,7 +719,14 @@ class MT5TradingBot:
         else:
             self._trade_log.append(entry)
     
-    def _log_signal(self, signal: Signal, df: pd.DataFrame, executed: bool = False) -> None:
+    def _log_signal(
+        self,
+        signal: Signal,
+        df: pd.DataFrame,
+        executed: bool = False,
+        strategy: Optional[str] = None,
+        context: Optional[dict[str, Any]] = None,
+    ) -> None:
         """Log a trading signal."""
         if not self.config.enable_excel_logging:
             return
@@ -722,6 +745,7 @@ class MT5TradingBot:
             "signal": signal.upper(),
             "symbol": self.config.symbol,
             "executed": executed,
+            "strategy": strategy,
             "price": tick.ask if signal == "buy" else (tick.bid if tick else 0),
             "ema_fast": last["ema_fast"] if "ema_fast" in last.index else 0,
             "ema_slow": last["ema_slow"] if "ema_slow" in last.index else 0,
@@ -732,6 +756,8 @@ class MT5TradingBot:
             "account_balance": account.balance if account else 0,
             "account_equity": account.equity if account else 0,
         }
+        if context:
+            entry["context"] = str(context)
         
         if self.storage:
             self.storage.log_signal(entry)
@@ -1408,6 +1434,10 @@ class MT5TradingBot:
         # Initialize tracked positions with current open positions
         positions = mt5.positions_get(symbol=self.config.symbol) or []
         self._tracked_positions = {pos.ticket for pos in positions}
+        for pos in positions:
+            strategy_name = self._extract_strategy_from_comment(getattr(pos, "comment", "") or "")
+            if strategy_name:
+                self._open_trade_strategies[pos.ticket] = strategy_name
         if positions:
             self.logger.info(f"Found {len(positions)} existing open position(s) to monitor")
         
@@ -2223,188 +2253,244 @@ class MT5TradingBot:
                 return "sell"
         
         return None
+
+    def _evaluate_strategy_signals(self, df: pd.DataFrame) -> tuple[dict[str, Signal], dict[str, float]]:
+        """Evaluate enabled strategies and return their signals with weights."""
+        strategy_signals: dict[str, Signal] = {}
+        strategy_weights: dict[str, float] = {}
+        
+        if self.config.enable_trend_strategy:
+            trend_signal = self._detect_trend_strategy(df)
+            if trend_signal:
+                strategy_signals["Trend"] = trend_signal
+                strategy_weights["Trend"] = self.config.strategy_weights.get("Trend", 1.0)
+        
+        if self.config.enable_scalping_strategy:
+            scalping_signal = self._detect_scalping_strategy(df)
+            if scalping_signal:
+                strategy_signals["Scalping"] = scalping_signal
+                strategy_weights["Scalping"] = self.config.strategy_weights.get("Scalping", 1.0)
+        
+        if self.config.enable_swing_strategy:
+            swing_signal = self._detect_swing_strategy(df)
+            if swing_signal:
+                strategy_signals["Swing"] = swing_signal
+                strategy_weights["Swing"] = self.config.strategy_weights.get("Swing", 1.0)
+        
+        if self.config.enable_breakout_strategy:
+            breakout_signal = self._detect_breakout_strategy(df)
+            if breakout_signal:
+                strategy_signals["Breakout"] = breakout_signal
+                strategy_weights["Breakout"] = self.config.strategy_weights.get("Breakout", 1.0)
+        
+        if self.config.enable_mean_reversion_strategy:
+            mean_reversion_signal = self._detect_mean_reversion_strategy(df)
+            if mean_reversion_signal:
+                strategy_signals["Mean Reversion"] = mean_reversion_signal
+                strategy_weights["Mean Reversion"] = self.config.strategy_weights.get("MeanReversion", 1.0)
+        
+        if self.config.enable_momentum_strategy:
+            momentum_signal = self._detect_momentum_strategy(df)
+            if momentum_signal:
+                strategy_signals["Momentum"] = momentum_signal
+                strategy_weights["Momentum"] = self.config.strategy_weights.get("Momentum", 1.0)
+        
+        if self.config.enable_divergence_strategy:
+            divergence_signal = self._detect_divergence_strategy(df)
+            if divergence_signal:
+                strategy_signals["Divergence"] = divergence_signal
+                strategy_weights["Divergence"] = self.config.strategy_weights.get("Divergence", 1.0)
+        
+        return strategy_signals, strategy_weights
+
+    def _aggregate_strategy_signals(
+        self,
+        strategy_signals: dict[str, Signal],
+        strategy_weights: dict[str, float],
+    ) -> tuple[Signal, dict[str, Any]]:
+        """Aggregate strategy signals based on alignment/weighting rules."""
+        metadata: dict[str, Any] = {
+            "strategy": "Multi-Strategy",
+            "strategy_count": len(strategy_signals),
+            "weights": strategy_weights.copy(),
+            "trigger_mode": "alignment",
+        }
+        
+        if not strategy_signals:
+            metadata["reason"] = "No strategies triggered"
+            return "flat", metadata
+        
+        buy_weight = sum(strategy_weights.get(s, 1.0) for s, sig in strategy_signals.items() if sig == "buy")
+        sell_weight = sum(strategy_weights.get(s, 1.0) for s, sig in strategy_signals.items() if sig == "sell")
+        
+        buy_count = sum(1 for sig in strategy_signals.values() if sig == "buy")
+        sell_count = sum(1 for sig in strategy_signals.values() if sig == "sell")
+        
+        metadata["buy_weight"] = buy_weight
+        metadata["sell_weight"] = sell_weight
+        metadata["buy_count"] = buy_count
+        metadata["sell_count"] = sell_count
+        
+        total_signals = len(strategy_weights) if strategy_weights else len(strategy_signals)
+        total_possible_weight = sum(strategy_weights.values()) if strategy_weights else total_signals
+        required_weight = (
+            total_possible_weight * (self.config.require_strategy_alignment / total_signals)
+            if total_signals
+            else 0
+        )
+        metadata["required_weight"] = required_weight
+        metadata["required_count"] = self.config.require_strategy_alignment
+        
+        use_weighted = bool(strategy_weights) and any(
+            w != 1.0 for w in strategy_weights.values()
+        )
+        metadata["weighted_mode"] = use_weighted
+        
+        if use_weighted:
+            if buy_weight >= required_weight and buy_weight > sell_weight:
+                metadata["reason"] = "Weighted buy threshold met"
+                return "buy", metadata
+            if sell_weight >= required_weight and sell_weight > buy_weight:
+                metadata["reason"] = "Weighted sell threshold met"
+                return "sell", metadata
+        else:
+            if buy_count >= self.config.require_strategy_alignment and buy_count > sell_count:
+                metadata["reason"] = "Strategy alignment (buy) met"
+                return "buy", metadata
+            if sell_count >= self.config.require_strategy_alignment and sell_count > buy_count:
+                metadata["reason"] = "Strategy alignment (sell) met"
+                return "sell", metadata
+        
+        metadata["reason"] = "Insufficient strategy alignment"
+        return "flat", metadata
     
-    def generate_signal(self, df: pd.DataFrame) -> Signal:
-        """Generate trading signal using multi-strategy approach."""
-        # Market condition filters
+    def generate_strategy_signals(self, df: pd.DataFrame) -> list[dict[str, Any]]:
+        """Generate one or more strategy signals for the current market state."""
+        signals: list[dict[str, Any]] = []
+        
         should_avoid, reason = self._check_market_conditions()
         if should_avoid:
             self.logger.debug(f"Market condition filter: {reason}")
-            return "flat"
+            return signals
         
-        # News filter
         should_avoid, reason = self._check_news_filter()
         if should_avoid:
             self.logger.debug(f"News filter: {reason}")
-            return "flat"
+            return signals
         
         if self.config.require_session_alignment and not self._session_allows_trading():
-            return "flat"
-
-        # Need at least 3 bars for trend analysis
+            return signals
+        
         if len(df) < 3:
-            return "flat"
-
+            return signals
+        
         last = df.iloc[-1]
         prev = df.iloc[-2]
         
         if last["atr"] <= 0 or pd.isna(last["atr"]):
             self.logger.debug("ATR is zero or NaN, skipping signal")
-            return "flat"
-            
+            return signals
+        
         trend_ratio = abs(last["ema_fast"] - last["ema_slow"]) / last["atr"]
         if trend_ratio < self.config.min_trend_ratio:
-            return "flat"
-
+            return signals
+        
         spread = self._current_spread_points()
         if spread and spread > self.config.max_spread_points:
-            self.logger.debug("Spread %.1f > max allowed %.1f", spread, self.config.max_spread_points)
-            return "flat"
-
-        # Multi-strategy detection with advanced voting/weighting
+            self.logger.debug(
+                "Spread %.1f > max allowed %.1f", spread, self.config.max_spread_points
+            )
+            return signals
+        
+        base_context = self._build_signal_context(df)
+        
         if self.config.enable_multi_strategy:
-            strategies = []
-            strategy_signals = {}
-            strategy_weights = {}
+            strategy_signals, strategy_weights = self._evaluate_strategy_signals(df)
+            trigger_mode = (self.config.strategy_trigger_mode or "any").lower()
+            if trigger_mode not in {"any", "alignment"}:
+                trigger_mode = "any"
             
-            if self.config.enable_trend_strategy:
-                trend_signal = self._detect_trend_strategy(df)
-                if trend_signal:
-                    strategies.append("Trend")
-                    strategy_signals["Trend"] = trend_signal
-                    strategy_weights["Trend"] = self.config.strategy_weights.get("Trend", 1.0)
-            
-            if self.config.enable_scalping_strategy:
-                scalping_signal = self._detect_scalping_strategy(df)
-                if scalping_signal:
-                    strategies.append("Scalping")
-                    strategy_signals["Scalping"] = scalping_signal
-                    strategy_weights["Scalping"] = self.config.strategy_weights.get("Scalping", 1.0)
-            
-            if self.config.enable_swing_strategy:
-                swing_signal = self._detect_swing_strategy(df)
-                if swing_signal:
-                    strategies.append("Swing")
-                    strategy_signals["Swing"] = swing_signal
-                    strategy_weights["Swing"] = self.config.strategy_weights.get("Swing", 1.0)
-            
-            if self.config.enable_breakout_strategy:
-                breakout_signal = self._detect_breakout_strategy(df)
-                if breakout_signal:
-                    strategies.append("Breakout")
-                    strategy_signals["Breakout"] = breakout_signal
-                    strategy_weights["Breakout"] = self.config.strategy_weights.get("Breakout", 1.0)
-            
-            if self.config.enable_mean_reversion_strategy:
-                mean_reversion_signal = self._detect_mean_reversion_strategy(df)
-                if mean_reversion_signal:
-                    strategies.append("MeanReversion")
-                    strategy_signals["MeanReversion"] = mean_reversion_signal
-                    strategy_weights["MeanReversion"] = self.config.strategy_weights.get("MeanReversion", 1.0)
-            
-            if self.config.enable_momentum_strategy:
-                momentum_signal = self._detect_momentum_strategy(df)
-                if momentum_signal:
-                    strategies.append("Momentum")
-                    strategy_signals["Momentum"] = momentum_signal
-                    strategy_weights["Momentum"] = self.config.strategy_weights.get("Momentum", 1.0)
-            
-            if self.config.enable_divergence_strategy:
-                divergence_signal = self._detect_divergence_strategy(df)
-                if divergence_signal:
-                    strategies.append("Divergence")
-                    strategy_signals["Divergence"] = divergence_signal
-                    strategy_weights["Divergence"] = self.config.strategy_weights.get("Divergence", 1.0)
-            
-            # Calculate weighted votes
-            buy_weight = sum(strategy_weights.get(s, 1.0) for s, sig in strategy_signals.items() if sig == "buy")
-            sell_weight = sum(strategy_weights.get(s, 1.0) for s, sig in strategy_signals.items() if sig == "sell")
-            
-            # Count unweighted signals for logging
-            buy_count = sum(1 for s in strategy_signals.values() if s == "buy")
-            sell_count = sum(1 for s in strategy_signals.values() if s == "sell")
-            
-            # Calculate total weight threshold (sum of all strategy weights * alignment requirement ratio)
-            total_possible_weight = sum(strategy_weights.values())
-            required_weight = total_possible_weight * (self.config.require_strategy_alignment / len(strategy_weights)) if strategy_weights else 0
-            
-            # Use weighted voting if weights are configured, otherwise use simple count
-            use_weighted = any(w != 1.0 for w in strategy_weights.values())
-            
-            if use_weighted:
-                # Weighted voting system
-                if buy_weight >= required_weight:
-                    self.logger.info(
-                        "BUY signal (Multi-Strategy Weighted: %s): Weight %.2f/%.2f | Count %d | Trend ratio: %.3f | ATR: %.5f | Spread: %.1f | Price: %.5f",
-                        ", ".join(strategies), buy_weight, required_weight, buy_count, trend_ratio, last["atr"], spread or 0, last["close"]
+            if trigger_mode == "any":
+                for strategy_name, sig in strategy_signals.items():
+                    context = dict(base_context)
+                    context.update(
+                        {
+                            "strategy": strategy_name,
+                            "weight": strategy_weights.get(strategy_name, 1.0),
+                            "reason": f"{strategy_name} strategy conditions met",
+                            "trigger_mode": "any",
+                        }
                     )
-                    return "buy"
-                
-                if sell_weight >= required_weight:
-                    self.logger.info(
-                        "SELL signal (Multi-Strategy Weighted: %s): Weight %.2f/%.2f | Count %d | Trend ratio: %.3f | ATR: %.5f | Spread: %.1f | Price: %.5f",
-                        ", ".join(strategies), sell_weight, required_weight, sell_count, trend_ratio, last["atr"], spread or 0, last["close"]
+                    signals.append(
+                        {
+                            "strategy": strategy_name,
+                            "signal": sig,
+                            "context": context,
+                        }
                     )
-                    return "sell"
             else:
-                # Simple voting system (original behavior)
-                required = self.config.require_strategy_alignment
-                if buy_count >= required:
-                    self.logger.info(
-                        "BUY signal (Multi-Strategy: %s): %d strategies agree | Trend ratio: %.3f | ATR: %.5f | Spread: %.1f | Price: %.5f",
-                        ", ".join(strategies), buy_count, trend_ratio, last["atr"], spread or 0, last["close"]
+                aggregated_signal, metadata = self._aggregate_strategy_signals(
+                    strategy_signals, strategy_weights
+                )
+                if aggregated_signal != "flat":
+                    context = dict(base_context)
+                    context.update(metadata)
+                    signals.append(
+                        {
+                            "strategy": metadata.get("strategy", "Multi-Strategy"),
+                            "signal": aggregated_signal,
+                            "context": context,
+                        }
                     )
-                    return "buy"
-                
-                if sell_count >= required:
-                    self.logger.info(
-                        "SELL signal (Multi-Strategy: %s): %d strategies agree | Trend ratio: %.3f | ATR: %.5f | Spread: %.1f | Price: %.5f",
-                        ", ".join(strategies), sell_count, trend_ratio, last["atr"], spread or 0, last["close"]
-                    )
-                    return "sell"
+        else:
+            prev2 = df.iloc[-3] if len(df) >= 3 else prev
+            ema_cross_up = prev["ema_fast"] <= prev["ema_slow"] and last["ema_fast"] > last["ema_slow"]
+            ema_cross_down = prev["ema_fast"] >= prev["ema_slow"] and last["ema_fast"] < last["ema_slow"]
             
-            # No sufficient strategy alignment
-            return "flat"
+            strong_bullish = (
+                last["ema_fast"] > last["ema_slow"] 
+                and prev["ema_fast"] > prev["ema_slow"]
+                and last["close"] > last["ema_fast"]
+                and trend_ratio >= self.config.min_trend_ratio * 1.5
+            )
+            strong_bearish = (
+                last["ema_fast"] < last["ema_slow"] 
+                and prev["ema_fast"] < prev["ema_slow"]
+                and last["close"] < last["ema_fast"]
+                and trend_ratio >= self.config.min_trend_ratio * 1.5
+            )
+            
+            price_momentum_bullish = last["close"] > prev["close"] and prev["close"] > prev2["close"]
+            price_momentum_bearish = last["close"] < prev["close"] and prev["close"] < prev2["close"]
+            
+            if ema_cross_up or (strong_bullish and price_momentum_bullish):
+                reason = "EMA crossover bullish" if ema_cross_up else "Trend continuation bullish"
+                if TECHNICAL_INDICATORS_AVAILABLE and "macd" in df.columns:
+                    if last["macd"] <= last["macd_signal"]:
+                        reason = None
+                if reason:
+                    context = dict(base_context)
+                    context["reason"] = reason
+                    signals.append({"strategy": "EMA Trend", "signal": "buy", "context": context})
+            elif ema_cross_down or (strong_bearish and price_momentum_bearish):
+                reason = "EMA crossover bearish" if ema_cross_down else "Trend continuation bearish"
+                if TECHNICAL_INDICATORS_AVAILABLE and "macd" in df.columns:
+                    if last["macd"] >= last["macd_signal"]:
+                        reason = None
+                if reason:
+                    context = dict(base_context)
+                    context["reason"] = reason
+                    signals.append({"strategy": "EMA Trend", "signal": "sell", "context": context})
         
-        # Fallback to original single strategy (EMA crossover)
-        prev2 = df.iloc[-3] if len(df) >= 3 else prev
-        ema_cross_up = prev["ema_fast"] <= prev["ema_slow"] and last["ema_fast"] > last["ema_slow"]
-        ema_cross_down = prev["ema_fast"] >= prev["ema_slow"] and last["ema_fast"] < last["ema_slow"]
-        
-        strong_bullish = (
-            last["ema_fast"] > last["ema_slow"] and 
-            prev["ema_fast"] > prev["ema_slow"] and
-            last["close"] > last["ema_fast"] and
-            trend_ratio >= self.config.min_trend_ratio * 1.5
-        )
-        
-        strong_bearish = (
-            last["ema_fast"] < last["ema_slow"] and 
-            prev["ema_fast"] < prev["ema_slow"] and
-            last["close"] < last["ema_fast"] and
-            trend_ratio >= self.config.min_trend_ratio * 1.5
-        )
-        
-        price_momentum_bullish = last["close"] > prev["close"] and prev["close"] > prev2["close"]
-        price_momentum_bearish = last["close"] < prev["close"] and prev["close"] < prev2["close"]
+        self._pending_strategy_signals = signals
+        return signals
 
-        if ema_cross_up or (strong_bullish and price_momentum_bullish):
-            signal_type = "crossover" if ema_cross_up else "trend continuation"
-            self.logger.info(
-                "BUY signal (%s): Trend ratio: %.3f | ATR: %.5f | Spread: %.1f | Price: %.5f",
-                signal_type, trend_ratio, last["atr"], spread or 0, last["close"]
-            )
-            return "buy"
-        
-        if ema_cross_down or (strong_bearish and price_momentum_bearish):
-            signal_type = "crossover" if ema_cross_down else "trend continuation"
-            self.logger.info(
-                "SELL signal (%s): Trend ratio: %.3f | ATR: %.5f | Spread: %.1f | Price: %.5f",
-                signal_type, trend_ratio, last["atr"], spread or 0, last["close"]
-            )
-            return "sell"
-        
-        return "flat"
+    def generate_signal(self, df: pd.DataFrame) -> Signal:
+        """Backward-compatible wrapper returning the first signal."""
+        signals = self.generate_strategy_signals(df)
+        if not signals:
+            return "flat"
+        return signals[0]["signal"]
 
     def _current_spread_points(self) -> Optional[float]:
         tick = mt5.symbol_info_tick(self.config.symbol)
@@ -2866,6 +2952,7 @@ class MT5TradingBot:
         signal: Signal,
         atr_value: float,
         df: Optional[pd.DataFrame] = None,
+        strategy_name: Optional[str] = None,
     ) -> Optional[dict]:
         tick = mt5.symbol_info_tick(self.config.symbol)
         symbol = mt5.symbol_info(self.config.symbol)
@@ -2962,7 +3049,7 @@ class MT5TradingBot:
             "sl": sl,
             "deviation": self.config.deviation_points,
             "magic": self.config.magic_number,
-            "comment": f"EMA_ATR_{pending_desc.replace(' ', '_').upper()}",
+            "comment": self._build_order_comment(strategy_name, pending_desc or ("BUY" if signal == "buy" else "SELL")),
             "type_filling": mt5.ORDER_FILLING_FOK
                 if hasattr(symbol, 'filling_mode') and symbol.filling_mode & mt5.ORDER_FILLING_FOK
                 else mt5.ORDER_FILLING_IOC,
@@ -2980,7 +3067,12 @@ class MT5TradingBot:
         self.logger.info(request_summary)
         return request
 
-    def _send_order(self, request: dict) -> bool:
+    def _send_order(
+        self,
+        request: dict,
+        strategy_name: Optional[str] = None,
+        strategy_context: Optional[dict[str, Any]] = None,
+    ) -> bool:
         import time as _pytime
         account = mt5.account_info()
         symbol_info = mt5.symbol_info(request['symbol']) if 'symbol' in request else None
@@ -2992,6 +3084,8 @@ class MT5TradingBot:
         action = {mt5.ORDER_TYPE_SELL: 'SELL', mt5.ORDER_TYPE_BUY: 'BUY'}.get(request.get('type'), 'UNKNOWN')
         lot_str = f"<code>{request.get('volume', 0):.2f}</code>"
         price_str = f"<code>{request.get('price', 0):.5f}</code>" if 'price' in request else ""
+        strategy_label = strategy_name or "N/A"
+        strategy_context = strategy_context or {}
         trade_msg = (
             f"<b>🟢 TRADE SIGNAL</b>\n\n"
             f"Action: <b>{action}</b>\n"
@@ -3005,6 +3099,10 @@ class MT5TradingBot:
             f"Margin: <code>${account.margin if account else 0:.2f}</code>\n"
             f"Margin Level: <code>{account.margin_level if account else 0:.2f}%</code>\n"
         )
+        if self.config.enable_strategy_notifications:
+            trade_msg += f"Strategy: <code>{strategy_label}</code>\n"
+            if strategy_context.get("reason"):
+                trade_msg += f"Reason: <code>{strategy_context['reason']}</code>\n"
         self._notify("🟢 Order Submit", trade_msg)
         # --- ENHANCED SLIPPAGE & LATENCY TRACKING ---
         send_time = _pytime.perf_counter()
@@ -3074,6 +3172,10 @@ class MT5TradingBot:
             f"Type: <code>{request.get('action', 'MARKET')}</code>\n"
             f"RetCode: <code>{result.retcode if result and hasattr(result, 'retcode') else 'N/A'}</code>\n"
         )
+        if self.config.enable_strategy_notifications:
+            res_msg += f"Strategy: <code>{strategy_label}</code>\n"
+            if strategy_context.get("reason"):
+                res_msg += f"Reason: <code>{strategy_context['reason']}</code>\n"
         
         # Enhanced logging with execution analytics
         log_msg = (
@@ -3105,16 +3207,20 @@ class MT5TradingBot:
             self.logger.info(f"Post-Trade Account Status: Balance: {post_account.balance:.2f}, Equity: {post_account.equity:.2f}, Margin: {post_account.margin:.2f}, Free Margin: {post_account.margin_free:.2f}, Leverage: {post_account.leverage}, Margin Level: {post_account.margin_level}")
         
         # Log trade with execution analytics
+        success = hasattr(result, "retcode") and result.retcode == mt5.TRADE_RETCODE_DONE
         if result and hasattr(result, 'retcode') and result.retcode == mt5.TRADE_RETCODE_DONE:
             signal_type = "BUY" if request.get('type') in [mt5.ORDER_TYPE_BUY, mt5.ORDER_TYPE_BUY_LIMIT, mt5.ORDER_TYPE_BUY_STOP] else "SELL"
             self._log_trade(
                 "OPEN", signal_type, fill_price or req_price or 0,
                 request.get('volume', 0), request.get('sl', 0), request.get('tp'),
                 result.order if hasattr(result, 'order') else None,
-                result, None, execution_analytics
+                result, None, execution_analytics, strategy=strategy_name
             )
+
+        if success:
+            self._refresh_position_strategy_map()
         
-        return hasattr(result, "retcode") and result.retcode == mt5.TRADE_RETCODE_DONE
+        return success
 
     def _close_position(self, position: object, reason: str = "Signal reversal") -> bool:
         """Close an open position."""
@@ -3127,6 +3233,12 @@ class MT5TradingBot:
         if symbol is None:
             self.logger.error("Unable to get symbol info for closing position")
             return False
+        
+        strategy_name = self._get_strategy_for_position(position)
+        strategy_label = strategy_name or "N/A"
+        strategy_info_line = (
+            f"Strategy: <code>{strategy_label}</code>\n" if self.config.enable_strategy_notifications else ""
+        )
         
         # Determine close price based on position type
         if position.type == mt5.ORDER_TYPE_BUY:
@@ -3157,6 +3269,7 @@ class MT5TradingBot:
                 f"🧪 <b>DRY-RUN CLOSE POSITION</b>\n\n"
                 f"Symbol: <code>{self.config.symbol}</code>\n"
                 f"Position: <code>{position.ticket}</code>\n"
+                f"{strategy_info_line}"
                 f"Volume: <code>{position.volume:.2f}</code> lots\n"
                 f"Close Price: <code>{price:.5f}</code>\n"
                 f"Reason: <code>{reason}</code>\n\n"
@@ -3188,6 +3301,7 @@ class MT5TradingBot:
             f"<b>Position Details</b>\n"
             f"Symbol: <code>{self.config.symbol}</code>\n"
             f"Position Ticket: <code>{position.ticket}</code>\n"
+            f"{strategy_info_line}"
             f"Direction: {direction_emoji} <b>{'BUY' if position.type == mt5.ORDER_TYPE_BUY else 'SELL'}</b>\n"
             f"Volume: <code>{position.volume:.2f}</code> lots\n\n"
             f"<b>Trade Results</b>\n"
@@ -3204,10 +3318,12 @@ class MT5TradingBot:
         self.logger.info(f"Position {position.ticket} closed. P&L: ${profit:.2f}")
         self._notify("✅ Position Closed", close_msg)
         
+        self._track_trade_performance(profit, strategy_name)
+        
         # Log trade and position
         signal_type = "BUY" if position.type == mt5.ORDER_TYPE_SELL else "SELL"  # Opposite for close
         self._log_trade("CLOSE", signal_type, price, position.volume, 
-                       position.sl, position.tp, position.ticket, result)
+                       position.sl, position.tp, position.ticket, result, strategy=strategy_name)
         self._log_position_change(position, "CLOSE", reason)
         
         # Track in daily/weekly history
@@ -3218,6 +3334,7 @@ class MT5TradingBot:
             "position_ticket": position.ticket,
             "symbol": self.config.symbol,
             "volume": position.volume,
+            "strategy": strategy_name,
         }
         self._daily_trade_history.append(trade_record)
         self._weekly_trade_history.append(trade_record)
@@ -3230,6 +3347,7 @@ class MT5TradingBot:
         
         # Remove from tracked positions
         self._tracked_positions.discard(position.ticket)
+        self._open_trade_strategies.pop(position.ticket, None)
         return True
     
     def _manage_position_risk(self, position: object, df: pd.DataFrame) -> None:
@@ -3347,6 +3465,12 @@ class MT5TradingBot:
         if not tick or not symbol:
             return
         
+        strategy_name = self._get_strategy_for_position(position)
+        strategy_label = strategy_name or "N/A"
+        strategy_info_line = (
+            f"Strategy: <code>{strategy_label}</code>\n" if self.config.enable_strategy_notifications else ""
+        )
+        
         if position.type == mt5.ORDER_TYPE_BUY:
             price = tick.bid
             order_type = mt5.ORDER_TYPE_SELL
@@ -3386,6 +3510,7 @@ class MT5TradingBot:
                 "💰 Partial Profit",
                 f"<b>Partial Position Closed</b>\n\n"
                 f"Position: <code>{position.ticket}</code>\n"
+                f"{strategy_info_line}"
                 f"Closed: <code>{close_volume:.2f}</code> lots ({self.config.partial_profit_percent*100:.0f}%)\n"
                 f"Remaining: <code>{position.volume - close_volume:.2f}</code> lots\n"
                 f"Profit: <code>${profit:.2f}</code>\n"
@@ -3395,13 +3520,14 @@ class MT5TradingBot:
             # Log partial close
             signal_type = "BUY" if position.type == mt5.ORDER_TYPE_SELL else "SELL"
             self._log_trade("PARTIAL_CLOSE", signal_type, price, close_volume,
-                          position.sl, position.tp, position.ticket, result)
+                          position.sl, position.tp, position.ticket, result, strategy=strategy_name)
             self._log_position_change(position, "PARTIAL_CLOSE", reason)
         else:
             self.logger.debug(f"Failed to partially close position {position.ticket}: {mt5.last_error()}")
     
     def _monitor_positions(self) -> None:
         """Monitor positions and detect when they're closed by SL/TP."""
+        self._refresh_position_strategy_map()
         current_positions = mt5.positions_get(symbol=self.config.symbol) or []
         current_tickets = {pos.ticket for pos in current_positions}
         
@@ -3431,8 +3557,16 @@ class MT5TradingBot:
                             contract_size = getattr(symbol_info, 'trade_contract_size', 100000)
                             profit_pct = (profit / (deal.price * deal.volume * contract_size)) * 100 if deal.volume > 0 and deal.price > 0 else 0
                             
+                            strategy_name = self._open_trade_strategies.pop(ticket, None)
+                            strategy_label = strategy_name or "N/A"
+                            strategy_info_line = (
+                                f"Strategy: <code>{strategy_label}</code>\n"
+                                if self.config.enable_strategy_notifications
+                                else ""
+                            )
+                            
                             # Track performance
-                            self._track_trade_performance(profit)
+                            self._track_trade_performance(profit, strategy_name)
                             
                             reason = "Take Profit" if profit > 0 else "Stop Loss"
                             direction_emoji = "🟢" if deal.type == mt5.DEAL_TYPE_BUY else "🔴"
@@ -3441,6 +3575,7 @@ class MT5TradingBot:
                                 f"🎯 <b>POSITION CLOSED BY {reason.upper()}</b>\n\n"
                                 f"Symbol: <code>{self.config.symbol}</code>\n"
                                 f"Position: <code>{ticket}</code>\n"
+                                f"{strategy_info_line}"
                                 f"Direction: {direction_emoji} {'BUY' if deal.type == mt5.DEAL_TYPE_BUY else 'SELL'}\n"
                                 f"Exit Price: <code>{deal.price:.5f}</code>\n"
                                 f"Volume: <code>{deal.volume:.2f}</code> lots\n"
@@ -3458,6 +3593,7 @@ class MT5TradingBot:
                                 "position_ticket": ticket,
                                 "symbol": self.config.symbol,
                                 "volume": deal.volume if hasattr(deal, 'volume') else 0,
+                                "strategy": strategy_name,
                             }
                             self._daily_trade_history.append(trade_record)
                             self._weekly_trade_history.append(trade_record)
@@ -3471,7 +3607,7 @@ class MT5TradingBot:
                             # Log the closed position
                             signal_type = "BUY" if deal.type == mt5.DEAL_TYPE_BUY else "SELL"
                             self._log_trade("CLOSE", signal_type, deal.price, deal.volume,
-                                          None, None, ticket, None)
+                                          None, None, ticket, None, strategy=strategy_name)
                             break
                     else:
                         # Position closed but couldn't find deal details
@@ -3480,10 +3616,19 @@ class MT5TradingBot:
         # Update tracked positions with current ones
         self._tracked_positions = current_tickets
 
-    def handle_signal(self, signal: Signal, df: pd.DataFrame) -> None:
+    def handle_signal(
+        self,
+        signal: Signal,
+        df: pd.DataFrame,
+        strategy_name: Optional[str] = None,
+        strategy_context: Optional[dict[str, Any]] = None,
+    ) -> None:
         """Handle trading signals: open new positions or manage existing ones."""
         if signal == "flat":
             return
+        
+        strategy_label = strategy_name or "N/A"
+        strategy_context = strategy_context or {}
         
         # Check risk limits
         can_trade, _ = self._check_risk_limits()
@@ -3493,7 +3638,9 @@ class MT5TradingBot:
         # Check maximum positions
         positions = mt5.positions_get(symbol=self.config.symbol) or []
         if len(positions) >= self.config.max_positions:
-            self.logger.debug(f"Maximum positions ({self.config.max_positions}) reached. Skipping new trade.")
+            self.logger.debug(
+                f"[{strategy_label}] Maximum positions ({self.config.max_positions}) reached. Skipping new trade."
+            )
             return
         
         # Check correlation/overexposure if correlation analyzer available
@@ -3504,22 +3651,22 @@ class MT5TradingBot:
                     current_symbols, self.config.symbol
                 )
                 if is_overexposed:
-                    self.logger.debug(f"Overexposure check failed: {reason}")
+                    self.logger.debug(f"[{strategy_label}] Overexposure check failed: {reason}")
                     return
             except Exception as e:
-                self.logger.debug(f"Error checking correlation: {e}")
+                self.logger.debug(f"[{strategy_label}] Error checking correlation: {e}")
         
         last = df.iloc[-1]
         atr_value = last["atr"] if not pd.isna(last["atr"]) and last["atr"] > 0 else 0
         
         # Check volatility
         if not self._check_volatility(atr_value):
-            self.logger.debug(f"Volatility too low (ATR: {atr_value:.5f}). Skipping trade.")
+            self.logger.debug(f"[{strategy_label}] Volatility too low (ATR: {atr_value:.5f}). Skipping trade.")
             return
         
         # Check multi-timeframe confirmation
         if not self._check_multitimeframe_confirmation(signal):
-            self.logger.debug("Signal not confirmed on higher timeframe. Skipping trade.")
+            self.logger.debug(f"[{strategy_label}] Signal not confirmed on higher timeframe. Skipping trade.")
             return
         
         # Check for existing position
@@ -3533,7 +3680,7 @@ class MT5TradingBot:
             # If signal is opposite to position, close the position
             if position_type and signal != position_type:
                 self.logger.info(
-                    f"Signal reversal detected: {signal.upper()} signal but {position_type.upper()} position open. Closing position."
+                    f"[{strategy_label}] Signal reversal detected: {signal.upper()} signal but {position_type.upper()} position open. Closing position."
                 )
                 
                 # Send notification about reversal
@@ -3542,6 +3689,8 @@ class MT5TradingBot:
                     f"Current Position: {position_type.upper()}\n"
                     f"New Signal: {signal.upper()}\n"
                     f"Symbol: <code>{self.config.symbol}</code>\n"
+                    f"Strategy: <code>{strategy_label}</code>\n"
+                    f"Reason: <code>{strategy_context.get('reason', 'N/A')}</code>\n"
                     f"Price: <code>{last['close']:.5f}</code>\n"
                     f"Trend Ratio: <code>{trend_ratio:.3f}</code>\n\n"
                     f"Closing existing position and preparing new {signal.upper()} order..."
@@ -3559,7 +3708,7 @@ class MT5TradingBot:
                 
                 # Log position status
                 self.logger.info(
-                    f"Open {position_type.upper()} position exists. Signal matches. "
+                    f"[{strategy_label}] Open {position_type.upper()} position exists. Signal matches. "
                     f"Holding position. Entry: {entry_price:.5f}, Current: {current_price:.5f}, "
                     f"P&L: ${existing_position.profit:.2f} ({pnl_pct:+.2f}%)"
                 )
@@ -3568,10 +3717,10 @@ class MT5TradingBot:
         # Cooldown check
         if self._last_trade_time and time.time() - self._last_trade_time < self.config.cooldown_seconds:
             remaining = self.config.cooldown_seconds - (time.time() - self._last_trade_time)
-            self.logger.info(f"In cooldown window. Skipping trade. {remaining:.0f}s remaining.")
+            self.logger.info(f"[{strategy_label}] In cooldown window. Skipping trade. {remaining:.0f}s remaining.")
             return
 
-        request = self._build_order_request(signal, atr_value, df)
+        request = self._build_order_request(signal, atr_value, df, strategy_name=strategy_name)
         if request:
             # Comprehensive pre-trade validation
             is_valid, validation_reason, validation_details = self._validate_pre_trade_checklist(
@@ -3609,12 +3758,23 @@ class MT5TradingBot:
             
             # Build comprehensive pre-trade notification
             tp_display = f"{tp:.5f}" if tp is not None else "N/A (Partial Profit)"
+            strategy_lines = ""
+            if self.config.enable_strategy_notifications:
+                if strategy_name:
+                    strategy_lines = f"Strategy: <code>{strategy_label}</code>\n"
+                    if strategy_context.get("reason"):
+                        strategy_lines += f"Reason: <code>{strategy_context['reason']}</code>\n"
+                    if "weight" in strategy_context:
+                        strategy_lines += f"Weight: <code>{strategy_context['weight']:.2f}</code>\n"
+                else:
+                    strategy_lines = "Strategy: <code>EMA Crossover + ATR</code>\n"
+            
             signal_msg = (
                 f"{direction_emoji} <b>{signal.upper()} SIGNAL DETECTED</b>\n\n"
                 f"<b>Signal Information</b>\n"
                 f"Signal Type: <code>{signal_type}</code>\n"
                 f"Symbol: <code>{self.config.symbol}</code>\n"
-                f"Strategy: EMA Crossover + ATR\n"
+                f"{strategy_lines}"
                 f"Current Price: <code>{last['close']:.5f}</code>\n\n"
                 f"<b>Pre-Trade Checklist</b>\n"
                 f"✅ Lot Size: <code>{validation_details.get('lot_size', 'N/A')}</code>\n"
@@ -3656,7 +3816,7 @@ class MT5TradingBot:
                 self._signal_log[-1]["executed"] = True
             
             # Execute the order
-            self._send_order(request)
+            self._send_order(request, strategy_name=strategy_name, strategy_context=strategy_context)
 
     def _check_connection_health(self) -> bool:
         """Check MT5 connection health and attempt reconnection if needed."""
@@ -4061,6 +4221,68 @@ class MT5TradingBot:
             return False, "Invalid OHLC data (close outside high/low range)"
         
         return True, None
+
+    def _build_signal_context(self, df: pd.DataFrame, extra: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Create a context dictionary with market information for notifications/logging."""
+        last = df.iloc[-1]
+        prev = df.iloc[-2] if len(df) >= 2 else last
+        atr_value = last["atr"] if "atr" in last.index else 0.0
+        ema_fast = last["ema_fast"] if "ema_fast" in last.index else 0.0
+        ema_slow = last["ema_slow"] if "ema_slow" in last.index else 0.0
+        trend_ratio = abs(ema_fast - ema_slow) / atr_value if atr_value else 0.0
+        spread = self._current_spread_points() or 0.0
+        
+        context = {
+            "price": last.get("close"),
+            "prev_price": prev.get("close"),
+            "atr": atr_value,
+            "ema_fast": ema_fast,
+            "ema_slow": ema_slow,
+            "trend_ratio": trend_ratio,
+            "spread": spread,
+            "timestamp": last.get("time"),
+        }
+        if extra:
+            context.update(extra)
+        return context
+
+    def _extract_strategy_from_comment(self, comment: str) -> Optional[str]:
+        """Extract strategy name from MT5 comment field."""
+        if not comment:
+            return None
+        match = re.search(r"STRAT:([A-Za-z0-9_\\-]+)", comment)
+        if match:
+            return match.group(1)
+        return None
+
+    def _build_order_comment(self, strategy_name: Optional[str], pending_desc: str) -> str:
+        """Construct MT5 order comment tagging strategy information."""
+        strategy_tag = f"STRAT:{(strategy_name or 'DEFAULT').upper()}"
+        base = pending_desc.replace(" ", "_").upper()
+        comment = f"{strategy_tag}|{base}"
+        # MT5 comment length is limited (typically 31 chars); truncate safely
+        return comment[:31]
+
+    def _refresh_position_strategy_map(self) -> None:
+        """Refresh mapping between open positions and their strategies."""
+        try:
+            positions = mt5.positions_get(symbol=self.config.symbol) or []
+        except Exception:
+            positions = []
+        for pos in positions:
+            if pos.ticket not in self._open_trade_strategies:
+                strategy_name = self._extract_strategy_from_comment(getattr(pos, "comment", "") or "")
+                if strategy_name:
+                    self._open_trade_strategies[pos.ticket] = strategy_name
+
+    def _get_strategy_for_position(self, position: object) -> Optional[str]:
+        """Get the strategy associated with an open position."""
+        if position.ticket in self._open_trade_strategies:
+            return self._open_trade_strategies[position.ticket]
+        strategy_name = self._extract_strategy_from_comment(getattr(position, "comment", "") or "")
+        if strategy_name:
+            self._open_trade_strategies[position.ticket] = strategy_name
+        return strategy_name
     
     def run(self) -> None:
         self.initialize()
@@ -4239,21 +4461,30 @@ class MT5TradingBot:
                         if len(df) > 0:
                             current_bar_time = df.iloc[-1]["time"]
                             if last_bar_time is None or current_bar_time > last_bar_time:
-                                signal_name = self.generate_signal(df)
+                                strategy_entries = self.generate_strategy_signals(df)
+                                if not strategy_entries:
+                                    self._log_signal("flat", df, executed=False)
+                                    last_bar_time = current_bar_time
+                                    continue
                                 
-                                # Apply market regime filter if available
-                                if current_regime and self.market_analyzer:
-                                    strategy_prefs = {"prefers_trending": True, "min_confidence": 0.6}
-                                    should_trade, regime_reason = self.market_analyzer.should_trade_in_current_regime(
-                                        current_regime, strategy_prefs
-                                    )
-                                    if not should_trade and signal_name != "flat":
-                                        self.logger.debug(f"Signal filtered by market regime: {regime_reason}")
-                                        signal_name = "flat"
+                                for entry in strategy_entries:
+                                    signal_name = entry.get("signal", "flat")
+                                    strategy_name = entry.get("strategy")
+                                    context = entry.get("context", {})
+                                    
+                                    # Apply optional market regime confirmation
+                                    if current_regime and self.market_analyzer and signal_name != "flat":
+                                        strategy_prefs = {"prefers_trending": True, "min_confidence": 0.6}
+                                        should_trade, regime_reason = self.market_analyzer.should_trade_in_current_regime(
+                                            current_regime, strategy_prefs
+                                        )
+                                        if not should_trade:
+                                            self.logger.debug(f"Signal filtered by market regime: {regime_reason}")
+                                            continue
+                                    
+                                    self._log_signal(signal_name, df, executed=False, strategy=strategy_name, context=context)
+                                    self.handle_signal(signal_name, df, strategy_name=strategy_name, strategy_context=context)
                                 
-                                # Log signal
-                                self._log_signal(signal_name, df, executed=False)
-                                self.handle_signal(signal_name, df)
                                 last_bar_time = current_bar_time
                     except Exception as e:
                         self.logger.error(f"Error in signal generation/handling: {e}")
